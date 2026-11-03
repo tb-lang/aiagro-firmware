@@ -21,6 +21,10 @@
  *    timer de 60s depois da virada caia em ehHoraEnvio (qualquer hora depois
  *    das 07:30) e virava um ciclo completo de envio — foi isso que esgotou a
  *    bateria da Bela na chuva de 30/set–04/out.
+ *
+ * c3 (03/nov): rede principal vira a Starlink do local (AiagroStarlink, a
+ *  mesma do Pivo Uniube); AiAgro do campus fica de reserva (WIFI_SSID_FB).
+ *  c1/c2 so conheciam a AiAgro e o Cafe calou em 26/out.
  */
 #include <Arduino.h>
 #include <Wire.h>
@@ -40,7 +44,7 @@
 // ====== Versao do firmware (sincronizar com arquivo VERSION do repo) ======
 // ATENCAO: se subir o arquivo VERSION sem subir esta constante, a placa entra
 // em LOOP INFINITO de OTA. Os dois TEM que andar juntos.
-#define VERSAO_FW "c2"
+#define VERSAO_FW "c3"
 
 // ====== Config por dispositivo (defaults; sobrescritos por build_flags) ======
 #ifndef DEVICE_CODIGO
@@ -128,6 +132,7 @@ void mostrarStatus(String texto) {
 }
 
 bool conectarWiFiReal(bool forcar);
+bool tentarRede(const char* ssid, const char* pass);
 bool conectarWiFi(bool forcar = false) {
   // c2: se a rede ja falhou neste ciclo, nao tenta de novo nos envios
   // seguintes nem no OTA — cada tentativa e radio ligado gastando bateria.
@@ -175,21 +180,34 @@ bool conectarWiFiReal(bool forcar) {
   Serial.println("WiFi FAIL apos 10 tentativas");
   return false;
 #else
-  Serial.print("Conectando WiFi");
+  // c3: tenta a principal (Starlink) e, se falhar, a reserva (AiAgro do
+  // campus, a unica que c1/c2 conheciam).
+  if (tentarRede(WIFI_SSID, WIFI_PASS)) return true;
+#ifdef WIFI_SSID_FB
+  WiFi.disconnect(true, true);
+  WiFi.mode(WIFI_OFF);
+  delay(300);
+  if (tentarRede(WIFI_SSID_FB, WIFI_PASS_FB)) return true;
+#endif
+  return false;
+#endif
+}
+
+bool tentarRede(const char* ssid, const char* pass) {
+  Serial.printf("Conectando WiFi [%s]", ssid);
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.begin(ssid, pass);
   unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
     delay(500); Serial.print(".");
   }
   Serial.println();
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("WiFi OK | IP: "); Serial.println(WiFi.localIP());
+    Serial.printf("WiFi OK [%s] | IP: ", ssid); Serial.println(WiFi.localIP());
     return true;
   }
-  Serial.println("WiFi FAIL");
+  Serial.printf("WiFi FAIL [%s]\n", ssid);
   return false;
-#endif
 }
 
 // ====== OTA ======
