@@ -4,7 +4,6 @@
  * + OTA via GitHub (pasta propria cafe_wifi/)
  * + POST direto pro Supabase (sem Sheets, sem LoRa, sem receptora)
  * + Pluviometro Hall A3144 com EXT0 wakeup (conta viradas durante deep sleep)
- *   (o Cafe NAO tem pluviometro instalado — GPIO 25 fica em pullup, pulsos=0)
  *
  * Pinagem AI Agro custom:
  *   RS485 TX 17 | RX 16 | DE/RE 32 | DHT22 4 | RELE 26 | VEXT 0
@@ -25,6 +24,12 @@
  * c3 (03/nov): rede principal vira a Starlink do local (AiagroStarlink, a
  *  mesma do Pivo Uniube); AiAgro do campus fica de reserva (WIFI_SSID_FB).
  *  c1/c2 so conheciam a AiAgro e o Cafe calou em 26/out.
+ *
+ * c4 (04/nov): falha de WiFi nao abandona mais o ciclo na primeira vez: so
+ *  desiste depois de MAX_FALHAS_WIFI seguidas (c2/c3 desistiam na primeira; na
+ *  c1 20 de 102 ciclos perderam o 1o pacote e seguiram enviando). Ordem igual
+ *  a da Bela b4/b5: rele, leitura de aquecimento descartada, leitura e so
+ *  depois WiFi e envio. A leitura nao depende mais da rede.
  */
 #include <Arduino.h>
 #include <Wire.h>
@@ -44,7 +49,7 @@
 // ====== Versao do firmware (sincronizar com arquivo VERSION do repo) ======
 // ATENCAO: se subir o arquivo VERSION sem subir esta constante, a placa entra
 // em LOOP INFINITO de OTA. Os dois TEM que andar juntos.
-#define VERSAO_FW "c3"
+#define VERSAO_FW "c4"
 
 // ====== Config por dispositivo (defaults; sobrescritos por build_flags) ======
 #ifndef DEVICE_CODIGO
@@ -82,6 +87,8 @@ const int   daylightOffset_sec = 0;
 // Sem hora certa (nunca pegou NTP desde que ligou), tenta de novo em 3h.
 // No c1 era 1h, e cada tentativa e um ciclo completo (rele + WiFi).
 #define SONO_SEM_HORA_S        (3 * 3600L)
+// Falhas de WiFi seguidas no mesmo ciclo antes de desistir.
+#define MAX_FALHAS_WIFI        3
 
 // ====== Pinos ======
 #define VEXT_PIN        0
@@ -109,7 +116,8 @@ RTC_DATA_ATTR uint32_t ciclo = 0;
 // pluviometro, NAO pra enviar.
 RTC_DATA_ATTR time_t  proximoEnvio    = 0;
 RTC_DATA_ATTR bool    timerEhRearme   = false;
-bool wifiDesistiu = false;   // no ciclo atual o WiFi ja falhou -> nao insiste
+int  falhasWifi = 0;          // falhas seguidas neste ciclo
+bool wifiDesistiu = false;   // chegou em MAX_FALHAS_WIFI -> nao insiste neste ciclo
 volatile unsigned long ultimoPulsoMs = 0;
 uint32_t pluviometroPulsosLidos = 0;
 float temperaturaAr=0, umidadeAr=0, umidadeSolo=0, tempSolo=0, phSolo=0, condutividade=0;
@@ -134,11 +142,12 @@ void mostrarStatus(String texto) {
 bool conectarWiFiReal(bool forcar);
 bool tentarRede(const char* ssid, const char* pass);
 bool conectarWiFi(bool forcar = false) {
-  // c2: se a rede ja falhou neste ciclo, nao tenta de novo nos envios
-  // seguintes nem no OTA — cada tentativa e radio ligado gastando bateria.
+  // c4: insiste ate MAX_FALHAS_WIFI seguidas; depois nao tenta mais neste ciclo
+  // nem no OTA — cada tentativa e radio ligado gastando bateria.
   if (wifiDesistiu) return false;
   bool ok = conectarWiFiReal(forcar);
-  if (!ok) wifiDesistiu = true;
+  if (ok) falhasWifi = 0;
+  else if (++falhasWifi >= MAX_FALHAS_WIFI) wifiDesistiu = true;
   return ok;
 }
 
@@ -381,17 +390,29 @@ void setup() {
   // Daqui pra baixo e sempre envio: power-on, timer agendado ou virada que
   // caiu na hora do envio. O sono ja foi calculado pra acordar no horario —
   // nao depende de NTP (no c1, sem hora o ehHoraEnvio barrava o envio).
-  mostrarStatus("CONECTANDO...");
+  // ORDEM (igual a Bela b4/b5): sensor PRIMEIRO, WiFi depois. Leitura de solo
+  // nao pode depender de internet.
+  mostrarStatus("LIGANDO SENSOR");
   digitalWrite(RELE_PIN, LOW);   // liga sensor 7x1
-  delay(2500);
+  delay(3000);                   // estabilizacao
+
+  // Leitura de aquecimento DESCARTADA: a primeira resposta do 7x1 vem com lixo.
+  Serial.println("--- Leitura de aquecimento (descartada) ---");
+  lerSensores();
+  delay(2000);
+
   for (int i = 0; i < NUMERO_DE_ENVIOS; i++) {
-    if (conectarWiFi(true)) {   // reconexao limpa a cada leitura
+    mostrarStatus("LENDO " + String(i+1) + "/" + String(NUMERO_DE_ENVIOS));
+    lerSensores();               // le SEMPRE, com ou sem rede
+    if (conectarWiFi(true)) {    // reconexao limpa a cada leitura
       mostrarStatus("ENVIANDO " + String(i+1) + "/" + String(NUMERO_DE_ENVIOS));
-      lerSensores();
       postParaSupabase(i);
     } else {
-      Serial.println("Sem WiFi neste ciclo, encerrando envios");
-      break;   // c2: sem rede nao le nem envia; nao fica com rele ligado a toa
+      Serial.printf("Envio %d: sem WiFi, leitura feita mas nao enviada\n", i+1);
+      if (wifiDesistiu) {
+        Serial.println("Sem WiFi neste ciclo, encerrando envios");
+        break;
+      }
     }
     if (i < NUMERO_DE_ENVIOS - 1) delay(15000);   // MODO TESTE (c1): 15s entre leituras
   }
