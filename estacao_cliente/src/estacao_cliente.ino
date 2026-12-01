@@ -37,7 +37,18 @@
  *
  * Ciclo: acorda no horario agendado (07:30 BR) ou por virada do pluviometro.
  *  - Wake timer/normal: N envios espacados + dorme ate o proximo dia
- *  - Wake EXT0 (virada): so incrementa contador no RTC e dorme 60s
+ *  - Wake EXT0 (virada): so incrementa contador no RTC e volta a dormir o
+ *    que faltava ate o envio agendado. Sem WiFi, sem rele, sem envio (e7).
+ *
+ * e7 (01/dez/2026) — pluviometro sem gastar bateria na chuva:
+ *   No e6 cada virada ligava o WiFi (ate 3 redes x 15 s) so pra saber a hora
+ *   e depois dormia 60 s; o wake por TIMER desses 60 s virava um ciclo
+ *   completo (rele + 3 envios). Numa chuva = dezenas de ciclos completos, e o
+ *   envio das 07:30 se perdia. Agora o horario do proximo envio fica guardado
+ *   no RTC (proximoEnvio, no relogio interno, que segue contando no deep
+ *   sleep) e a virada so soma o pulso e dorme o restante. Se a bascula parar
+ *   com o ima em cima do reed (pino preso em LOW), dorme so por timer pra nao
+ *   acordar em loop.
  */
 #include <Arduino.h>
 #include <WiFi.h>
@@ -54,7 +65,7 @@
 #include "provisao.h"
 
 // ====== Versao do firmware (sincronizar com o arquivo VERSION do repo) ======
-#define VERSAO_FW "e6"
+#define VERSAO_FW "e7"
 
 // ====== Config por dispositivo (defaults; sobrescritos por build_flags) ======
 #ifndef DEVICE_CODIGO
@@ -117,6 +128,10 @@ RTC_DATA_ATTR uint32_t pluviometroPulsos = 0;
 RTC_DATA_ATTR uint32_t ciclo = 0;
 RTC_DATA_ATTR char     otaAlvo[8] = {0};    // versao que o OTA esta perseguindo
 RTC_DATA_ATTR uint8_t  otaTentativas = 0;
+// e7: quando o proximo ciclo de envio deve acontecer, no relogio interno
+// (time(nullptr) segue contando no deep sleep; com ou sem NTP, o que importa
+// e a diferenca). 0 = nao sabe (boot frio).
+RTC_DATA_ATTR time_t   proximoEnvio = 0;
 #define OTA_MAX_TENTATIVAS 3
 volatile unsigned long ultimoPulsoMs = 0;
 uint32_t pluviometroPulsosLidos = 0;
@@ -386,13 +401,17 @@ bool postParaSupabase(int indice) {
   return (code == 201);
 }
 
-void dormir(long segundos) {
+void dormir(long segundos, bool acordaPorVirada = true) {
+  if (segundos < 1) segundos = 1;
   Serial.printf("Dormindo %lds...\n", segundos);
+  // e7: todo wake por TIMER e um ciclo de envio; guarda quando ele vence pra
+  // uma virada no meio do caminho saber quanto falta sem ligar o WiFi.
+  proximoEnvio = time(nullptr) + segundos;
   digitalWrite(RELE_PIN, HIGH);   // com o rele ligado antes do WiFi, todo
                                   // caminho de saida tem que desligar o sensor
   WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
   led(false); digitalWrite(VEXT_PIN, HIGH);
-  esp_sleep_enable_ext0_wakeup((gpio_num_t)PLUVIOMETRO_PIN, 0);
+  if (acordaPorVirada) esp_sleep_enable_ext0_wakeup((gpio_num_t)PLUVIOMETRO_PIN, 0);
   esp_sleep_enable_timer_wakeup((uint64_t)segundos * 1000000ULL);
   esp_deep_sleep_start();
 }
@@ -417,6 +436,25 @@ void setup() {
   esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
   if (wakeup_reason == ESP_SLEEP_WAKEUP_EXT0)      pluviometroPulsos++;
   if (wakeup_reason == ESP_SLEEP_WAKEUP_UNDEFINED) pluviometroPulsos = 0;
+
+  // ---------------------------------------------------------------- virada (e7)
+  // Caminho curto: soma o pulso (ja feito acima) e volta a dormir o que faltava
+  // ate o envio agendado. Sem WiFi, sem rele, sem portal. Acordada so ~0,1 s
+  // (ate 1 s se o ima demorar a sair de cima do reed).
+  if (wakeup_reason == ESP_SLEEP_WAKEUP_EXT0) {
+    ultimoPulsoMs = millis();   // a borda que acordou ja contou: ignora o repique
+    long falta = (proximoEnvio > 0) ? (long)(proximoEnvio - time(nullptr)) : 0;
+    if (proximoEnvio > 0 && falta > 5) {
+      unsigned long t0 = millis();
+      while (digitalRead(PLUVIOMETRO_PIN) == LOW && millis() - t0 < 1000) delay(10);
+      bool reedPreso = (digitalRead(PLUVIOMETRO_PIN) == LOW);
+      falta = (long)(proximoEnvio - time(nullptr));
+      Serial.printf("[PLUV] virada contada (total %u), faltam %lds pro envio%s\n",
+        pluviometroPulsos, falta, reedPreso ? " | reed preso: dorme so por timer" : "");
+      dormir(falta, !reedPreso);
+    }
+    // Faltando <= 5 s (ou sem agenda): esta e a hora do envio, segue o ciclo.
+  }
 
   ciclo++;
   Serial.printf("\n=== %s V%s | Ciclo %u | wakeup=%d ===\n",
@@ -497,27 +535,9 @@ void setup() {
   // exatamente no horario agendado. Nao precisa (nem deve) perguntar ao NTP —
   // era por isso que em campo nao funcionava: sem WiFi, horaOk ficava false,
   // ehHoraEnvio virava false e o ciclo inteiro (inclusive o rele) era pulado.
-  bool deveEnviar = bootFrio || wakeTimer;
-
-  // Virada do pluviometro e o unico caso que precisa consultar a hora, pra
-  // saber se caiu bem no horario de envio ou se e so pra contar. E o unico
-  // caso que NAO liga o rele: numa chuva sao dezenas de viradas, e cada uma
-  // custaria 3 s de 7x1 energizado pra ler o mesmo solo. Por isso e tambem o
-  // unico caso em que o WiFi vem antes do sensor.
-  if (wakeup_reason == ESP_SLEEP_WAKEUP_EXT0) {
-    online = Provisao::conectar(pcfg);
-    if (online) {
-      configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
-      if (getLocalTime(&timeinfo)) horaOk = true;
-    }
-    bool exatamenteHora = (horaOk &&
-      timeinfo.tm_hour == HORA_ENVIO_AGENDADO && timeinfo.tm_min == MINUTO_ENVIO_AGENDADO);
-    if (!exatamenteHora) {
-      Serial.println("[PLUV] virada contada, voltando a dormir");
-      dormir(60);
-    }
-    deveEnviar = true;
-  }
+  // e7: virada que chega aqui caiu na hora do envio (o caminho curto la em
+  // cima ja devolveu ao sono todas as outras), entao tambem e ciclo de envio.
+  bool deveEnviar = bootFrio || wakeTimer || (wakeup_reason == ESP_SLEEP_WAKEUP_EXT0);
 
   if (deveEnviar) {
     // ORDEM (b4 da Bela Vista, validada em campo): sensor PRIMEIRO, WiFi
