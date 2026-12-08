@@ -9,12 +9,47 @@
  *   -DDISP_ID_RECEPTORA     UUID do dispositivo receptora no Supabase
  *   -DWIFI_SSID / -DWIFI_PASS
  *
- * OTA: checa GitHub no boot e a cada 6h. Se VERSION remoto != VERSAO_FW local,
- * baixa builds/<DEVICE_CODIGO>.bin e auto-flasha.
- *
- * Faz dual write: Google Sheets (legado) + Supabase (novo).
+ * OTA: checa GitHub no boot e a cada 6h. So atualiza pra cima (VERSAO_NUM).
  *
  * PINOS (Placa AI Agro): LoRa SCK 18 | MISO 19 | MOSI 23 | SS 5 | RST 14 | DIO0 27 | LED 2
+ *
+ * ---------------------------------------------------------------------------
+ * v14 (07/dez/2026) — "so manda quando alguem liga" (Bela Vista)
+ *
+ * O banco mostrou (receptora e3ec937e, Bela):
+ *   - heartbeat diario 17:33 de 07/11 a 21/11, depois SOME;
+ *   - boot de 29/11 ~15:51 sem heartbeat, 30/11 sem heartbeat, 01/12 15:52 ok;
+ *   - rajadas de 6 pacotes chegando com 1, 2 ou 4 (30/11: 1 de 6);
+ *   - WiFi da receptora em 11-28% (~ -85 dBm): rede no limite.
+ * Erros da v13 que explicam isso:
+ *   1. Heartbeat: 1 tentativa de WiFi de 8 s. Falhou -> espera 24 h
+ *      (ultimaBateria = millis() mesmo na falha). Receptora fica invisivel dias.
+ *   2. Pacote de estacao: se o WiFi falha, o pacote e PERDIDO. Sem fila.
+ *   3. Radio: LoRa.parsePacket() poe o SX1278 em standby depois de cada pacote
+ *      e em RX_SINGLE (escuta ~100 ms e desliga) entre as chamadas. Durante o
+ *      POST (ate 3 x 8 s de WiFi + TLS) o radio estava SURDO.
+ *   4. Radio nunca e reconfigurado. Se o SX1278 resetar (picada de tensao no
+ *      3,3 V quando o WiFi liga, brownout desligado), ele volta em FSK/434 MHz
+ *      e o parsePacket nao consegue voltar pra LoRa (o bit LongRange so muda
+ *      em SLEEP). Fica surdo ate alguem desligar e ligar.
+ *   5. Sem watchdog: ESP travado (WiFi/TLS) so volta religando.
+ *   6. WiFi.disconnect(true, true) apagava a config de WiFi da flash a cada
+ *      pacote (gasto de flash a toa).
+ * O que a v14 faz:
+ *   - FILA em RAM (40 linhas): pacote e heartbeat entram na fila e so saem
+ *     depois do HTTP 201. Retenta a cada 5 min.
+ *   - Hora real da leitura: sincroniza NTP quando tem WiFi e manda
+ *     recebido_em = hora em que o pacote CHEGOU no radio (nao a hora do POST).
+ *     Sem NTP ainda, deixa o banco carimbar (now()).
+ *   - WiFi: ate 3 tentativas de 15 s, resetando o radio WiFi entre elas.
+ *   - LoRa em RX CONTINUO de verdade: le o flag RxDone por SPI e volta pro
+ *     RX continuo logo depois de copiar o pacote, ANTES do WiFi.
+ *   - Saude do LoRa a cada 60 s (registro de versao e modo). Errado -> reinicia
+ *     o radio. Nao voltou -> reinicia o ESP.
+ *   - Watchdog de 120 s (OTA ganha 10 min).
+ *   - Reinicio preventivo: depois de 24 h ligado (fila vazia e sem pacote nos
+ *     ultimos 5 min) ou 6 h tentando postar sem conseguir.
+ * ---------------------------------------------------------------------------
  */
 #include <Arduino.h>
 #include <SPI.h>
@@ -24,23 +59,16 @@
 #include <HTTPClient.h>
 #include <HTTPUpdate.h>
 #include <ArduinoJson.h>
+#include <esp_task_wdt.h>
+#include <time.h>
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
 
 // ====== Versao do firmware (sincronizar com arquivo VERSION do repo) ======
-// v11 (jun/2026): SEM light sleep (a v10 com light sleep + DIO0 wake travou
-// em campo — receptora dormiu e nao acordou). Modelo: ESP32 sempre acordado,
-// WiFi OFF entre pacotes. Quando chega pacote LoRa, liga WiFi (timeout 5s,
-// nao 20s), posta no Supabase, desliga WiFi. Mais robusto que light sleep.
-// Consumo medio: ~30mA (LoRa RX + ESP32 active + WiFi off).
-// Mantem TESTE_FAZENDA_EST2 + leitura bateria propria + voltagem_receptora.
-#define VERSAO_FW "13"
-#define VERSAO_NUM 13
+#define VERSAO_FW "14"
+#define VERSAO_NUM 14
 
-// Clock da CPU. Ate a v12 a receptora rodava a 240 MHz o tempo todo, mesmo
-// passando ~24h/dia so em polling de SPI (LoRa.parsePacket + delay 20ms).
-// A 80 MHz o ESP32 sai de ~40-45mA para ~20-25mA; o WiFi segue funcionando
-// (80 MHz e o piso dele). Medido em bancada antes de virar producao.
+// Clock da CPU: 80 MHz desde a v13 (~20-25 mA em repouso; 80 e o piso do WiFi).
 #ifndef CPU_MHZ
   #define CPU_MHZ 80
 #endif
@@ -66,10 +94,6 @@
 #endif
 
 // ====== Multi-estacao: mapa origem -> UUID Supabase ======
-// Receptora pode atender VARIAS estacoes no ar. Cada pacote LoRa traz "origem"
-// (string), e procuramos aqui o dispositivo_id certo pra subir pro Supabase.
-// Se MULTI_ESTACOES estiver definido, usa esse mapa; senao usa ESTACAO_ESPERADA
-// + DISP_ID_ESTACAO (modo single-estacao, retro-compativel).
 struct EstacaoMap {
   const char* origem;
   const char* uuid;
@@ -81,9 +105,7 @@ static const EstacaoMap ESTACOES_ATENDIDAS[] = {
 #else
   { ESTACAO_ESPERADA, DISP_ID_ESTACAO },
   #ifdef TESTE_FAZENDA_EST2
-  // Estacao secundaria pra TESTE DE ALCANCE LoRa.
-  // Usa o MESMO UUID da estacao principal — distinguir pelo campo versao_fw
-  // (a estacao de teste deve compilar com VERSAO_FW="TESTE").
+  // Estacao secundaria pra TESTE DE ALCANCE LoRa (mesmo UUID; distinguir por versao_fw).
   { "FAZENDA_EST2", DISP_ID_ESTACAO },
   #endif
 #endif
@@ -107,13 +129,12 @@ const char* getDispIdFor(const char* origem) {
 #define LED_PIN     2
 #define VOLT_PIN   34   // ADC1_CH6 — divisor da bateria 12V da receptora
 
-// Le ADC raw da bateria (media de 4 amostras)
-uint16_t lerBateriaRaw() {
-  analogSetAttenuation(ADC_11db);
-  uint32_t soma = 0;
-  for (int i = 0; i < 4; i++) { soma += analogRead(VOLT_PIN); delay(5); }
-  return soma / 4;
-}
+// ====== Registros do SX1278 usados na checagem de saude ======
+#define REG_OP_MODE_SX     0x01
+#define REG_IRQ_FLAGS_SX   0x12
+#define REG_VERSION_SX     0x42
+#define IRQ_RX_DONE_SX     0x40
+#define OPMODE_LORA_RXCONT 0x85   // LongRange (0x80) + RX continuo (0x05)
 
 // ====== Endpoints fixos ======
 const char* GOOGLE_SCRIPT_URL =
@@ -129,27 +150,50 @@ const String OTA_URL_BINARIO =
   String("https://raw.githubusercontent.com/tb-lang/aiagro-firmware/main/receptora_lora/builds/")
   + DEVICE_CODIGO + ".bin";
 
-// ====== Controle OTA ======
-const unsigned long INTERVALO_OTA_MS = 6UL * 3600UL * 1000UL; // 6h
-unsigned long ultimaCheckOTA = 0;
-
-// ====== Heartbeat de bateria da receptora (1x/dia) ======
-// Independe de pacote de estacao: mesmo que NENHUMA estacao mande nada, a
-// receptora se reporta 1x/dia com a propria bateria. Assim da pra ver no
-// Supabase que ela esta viva e com carga.
-// Producao = 24h. Em ensaio de consumo usa-se 1h pra ter curva em vez de
-// um ponto solto; o custo extra e ~2% (o gasto e o repouso, nao o envio).
+// ====== Tempos ======
+const unsigned long INTERVALO_OTA_MS      = 6UL * 3600UL * 1000UL;   // 6 h
 #ifndef INTERVALO_BATERIA_H
   #define INTERVALO_BATERIA_H 24
 #endif
-const unsigned long INTERVALO_BATERIA_MS = (unsigned long)INTERVALO_BATERIA_H * 3600UL * 1000UL;
-unsigned long ultimaBateria = 0;
+const unsigned long INTERVALO_BATERIA_MS  = (unsigned long)INTERVALO_BATERIA_H * 3600UL * 1000UL;
+const unsigned long INTERVALO_RETENTA_MS  = 5UL * 60UL * 1000UL;     // fila: retenta a cada 5 min
+const unsigned long INTERVALO_SAUDE_MS    = 60UL * 1000UL;           // checa o radio a cada 60 s
+const unsigned long REINICIO_PREVENTIVO_MS = 24UL * 3600UL * 1000UL; // 24 h ligado
+const unsigned long SEM_POST_MAX_MS       = 6UL * 3600UL * 1000UL;   // 6 h tentando sem conseguir
+const unsigned long QUIETO_ANTES_REINICIO_MS = 5UL * 60UL * 1000UL;  // nao reinicia no meio de rajada
+const unsigned long WIFI_TIMEOUT_MS       = 15000UL;
+const int           WIFI_TENTATIVAS       = 3;
+const int           WDT_SEGUNDOS          = 120;
+const int           WDT_SEGUNDOS_OTA      = 600;
+
+unsigned long ultimaCheckOTA   = 0;
+unsigned long ultimaBateria    = 0;
+unsigned long ultimaRetenta    = 0;
+unsigned long ultimaSaude      = 0;
+unsigned long ultimoPostOK     = 0;   // ultimo HTTP 201
+unsigned long ultimoPacoteLoRa = 0;
+bool          relogioOK        = false;
 
 // ====== Estatistica ======
 uint32_t totalRecebidos = 0;
 uint32_t totalIgnorados = 0;
-uint32_t totalSheetsOK = 0, totalSheetsFalha = 0;
 uint32_t totalSupabaseOK = 0, totalSupabaseFalha = 0;
+uint32_t totalDescartados = 0;
+uint32_t totalReinitLoRa = 0;
+
+// ====== Fila de envio (RAM) ======
+// Cada item e o JSON pronto pro Supabase, menos o recebido_em, que e
+// calculado na hora do POST a partir de quando o pacote chegou.
+#define FILA_MAX 40
+struct ItemFila {
+  String json;          // JSON sem recebido_em
+  time_t epochChegada;  // hora UTC em que chegou (0 = relogio ainda nao sincronizado)
+  unsigned long msChegada;
+};
+ItemFila fila[FILA_MAX];
+int filaIni = 0, filaQtd = 0;
+
+void alimentarWDT() { esp_task_wdt_reset(); }
 
 void piscarLED(int vezes, int ms) {
   for (int i = 0; i < vezes; i++) {
@@ -164,45 +208,115 @@ int rssiParaPct(int rssi, int rssiMin, int rssiMax) {
   return map(rssi, rssiMin, rssiMax, 0, 100);
 }
 
-void iniciarLoRa() {
+// Le ADC raw da bateria (media de 4 amostras). Sempre com WiFi desligado.
+uint16_t lerBateriaRaw() {
+  analogSetAttenuation(ADC_11db);
+  uint32_t soma = 0;
+  for (int i = 0; i < 4; i++) { soma += analogRead(VOLT_PIN); delay(5); }
+  return soma / 4;
+}
+
+// ====== LoRa ======
+// Leitura direta de registro do SX1278 (a biblioteca nao expoe readRegister).
+uint8_t loraLerRegistro(uint8_t reg) {
+  SPI.beginTransaction(SPISettings(8E6, MSBFIRST, SPI_MODE0));
+  digitalWrite(LORA_SS, LOW);
+  SPI.transfer(reg & 0x7F);
+  uint8_t v = SPI.transfer(0x00);
+  digitalWrite(LORA_SS, HIGH);
+  SPI.endTransaction();
+  return v;
+}
+
+bool iniciarLoRa() {
   pinMode(LORA_RST, OUTPUT);
   digitalWrite(LORA_RST, LOW);  delay(200);
   digitalWrite(LORA_RST, HIGH); delay(500);
   SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_SS);
   LoRa.setPins(LORA_SS, LORA_RST, LORA_DIO0);
   for (int i = 1; i <= 5; i++) {
+    alimentarWDT();
     if (LoRa.begin(915E6)) {
       LoRa.setSpreadingFactor(7);
       LoRa.setSignalBandwidth(125E3);
       LoRa.setCodingRate4(5);
-      Serial.println("LoRa OK (915MHz / SF7 / BW125 / CR4/5)");
+      LoRa.receive();   // RX continuo
+      Serial.println("LoRa OK (915MHz / SF7 / BW125 / CR4/5) em RX continuo");
       piscarLED(3, 100);
-      return;
+      return true;
     }
     Serial.printf("LoRa tentativa %d falhou\n", i);
     delay(500);
   }
-  Serial.println("ERRO FATAL: LoRa nao iniciou");
-  while (true) { piscarLED(1, 50); delay(200); }
+  return false;
+}
+
+// Confere se o radio ainda esta em LoRa + RX continuo. Se nao estiver
+// (reset por picada de tensao, travado), reconfigura. Sem volta -> reinicia.
+void checarSaudeLoRa() {
+  uint8_t versao = loraLerRegistro(REG_VERSION_SX);
+  uint8_t modo   = loraLerRegistro(REG_OP_MODE_SX);
+  if (versao == 0x12 && modo == OPMODE_LORA_RXCONT) return;
+
+  Serial.printf("[LORA] radio fora do modo (versao=0x%02X modo=0x%02X) -> reconfigurando\n",
+                versao, modo);
+  totalReinitLoRa++;
+  if (!iniciarLoRa()) {
+    Serial.println("[LORA] nao voltou -> reiniciando o ESP");
+    delay(200);
+    ESP.restart();
+  }
+}
+
+// ====== Relogio (NTP) ======
+void sincronizarRelogio() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  configTime(0, 0, "pool.ntp.org", "time.google.com");
+  struct tm t;
+  if (getLocalTime(&t, 5000)) {
+    if (!relogioOK) Serial.println("[NTP] relogio sincronizado (UTC)");
+    relogioOK = true;
+  } else {
+    Serial.println("[NTP] falhou (segue sem hora; banco carimba now())");
+  }
+}
+
+time_t agoraEpoch() {
+  if (!relogioOK) return 0;
+  time_t t = time(nullptr);
+  return (t > 1700000000) ? t : 0;
+}
+
+// ====== WiFi ======
+void desligarWiFi() {
+  WiFi.disconnect(true, false);   // desliga o radio, NAO apaga a config (era true,true)
+  WiFi.mode(WIFI_OFF);
+  delay(50);
 }
 
 bool conectarWiFi() {
   if (WiFi.status() == WL_CONNECTED) return true;
-  Serial.print("Conectando WiFi");
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  unsigned long start = millis();
-  // Timeout 8s (era 20s) — desistir cedo pra nao bloquear LoRa
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 8000) {
-    delay(200); Serial.print(".");
+  for (int tentativa = 1; tentativa <= WIFI_TENTATIVAS; tentativa++) {
+    Serial.printf("Conectando WiFi (tentativa %d/%d)", tentativa, WIFI_TENTATIVAS);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    unsigned long start = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_TIMEOUT_MS) {
+      delay(250); Serial.print(".");
+      alimentarWDT();
+    }
+    Serial.println();
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.printf("WiFi OK | IP %s | RSSI %d dBm\n",
+                    WiFi.localIP().toString().c_str(), WiFi.RSSI());
+      piscarLED(2, 200);
+      if (!relogioOK) sincronizarRelogio();
+      return true;
+    }
+    Serial.printf("WiFi FAIL (status %d)\n", WiFi.status());
+    desligarWiFi();          // reseta o radio WiFi antes de tentar de novo
+    delay(1000);
   }
-  Serial.println();
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("WiFi OK | IP: "); Serial.println(WiFi.localIP());
-    piscarLED(2, 200);
-    return true;
-  }
-  Serial.println("WiFi FAIL");
   return false;
 }
 
@@ -216,13 +330,12 @@ void verificarOTA() {
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
-  // cache-buster: ?cb=<random> evita o cache distribuido do CDN do GitHub
-  // (sem isso, maquinas diferentes do POP servem versoes diferentes por ~5 min)
   String urlVersion = String(OTA_URL_VERSION) + "?cb=" + String(esp_random());
   if (!http.begin(client, urlVersion)) {
     Serial.println("OTA: falha ao abrir URL de versao");
     return;
   }
+  http.setTimeout(10000);
   int code = http.GET();
   if (code != 200) {
     Serial.printf("OTA: HTTP %d ao ler VERSION, pulando\n", code);
@@ -233,24 +346,22 @@ void verificarOTA() {
   novaVersao.trim();
   http.end();
 
-  // Comparacao NUMERICA com bloqueio de downgrade. Antes era `!=` cego: uma
-  // placa gravada com versao nova via o VERSION defasado no GitHub e se
-  // REBAIXAVA sozinha, em loop. E exatamente o caso agora — a v13 roda em
-  // bancada enquanto o repo ainda publica 12.
   long numRemoto = novaVersao.toInt();
   if (numRemoto <= VERSAO_NUM) {
-    Serial.printf("OTA: remoto %s <= local %s, nada a fazer\n",
-                  novaVersao.c_str(), VERSAO_FW);
+    Serial.printf("OTA: remoto %s <= local %s, nada a fazer\n", novaVersao.c_str(), VERSAO_FW);
     return;
   }
 
-  Serial.printf("OTA: nova versao disponivel: %s (atual %s)\n", novaVersao.c_str(), VERSAO_FW);
+  Serial.printf("OTA: nova versao %s (atual %s)\n", novaVersao.c_str(), VERSAO_FW);
   String urlBin = OTA_URL_BINARIO + "?cb=" + String(esp_random());
-  Serial.printf("OTA: baixando %s\n", urlBin.c_str());
   WiFiClientSecure clientUpdate;
   clientUpdate.setInsecure();
   httpUpdate.rebootOnUpdate(true);
+  esp_task_wdt_init(WDT_SEGUNDOS_OTA, true);   // download pode passar de 2 min
+  alimentarWDT();
   t_httpUpdate_return ret = httpUpdate.update(clientUpdate, urlBin);
+  esp_task_wdt_init(WDT_SEGUNDOS, true);
+  alimentarWDT();
   switch (ret) {
     case HTTP_UPDATE_FAILED:
       Serial.printf("OTA: FALHOU (%d): %s\n",
@@ -266,24 +377,12 @@ void verificarOTA() {
 }
 
 // ====== POSTs ======
-bool postParaSheets(const String& jsonStr) {
-  if (WiFi.status() != WL_CONNECTED) { if (!conectarWiFi()) return false; }
-  HTTPClient http;
-  http.begin(GOOGLE_SCRIPT_URL);
-  http.setTimeout(8000);
-  http.addHeader("Content-Type", "application/json");
-  int httpCode = http.POST(jsonStr);
-  Serial.printf("  [Sheets] HTTP %d\n", httpCode);
-  http.end();
-  return (httpCode == 200 || httpCode == 302);
-}
-
 bool postParaSupabase(const String& jsonStr) {
-  if (WiFi.status() != WL_CONNECTED) { if (!conectarWiFi()) return false; }
+  if (WiFi.status() != WL_CONNECTED) return false;
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
-  http.begin(client, SUPABASE_URL);
+  if (!http.begin(client, SUPABASE_URL)) return false;
   http.setTimeout(10000);
   http.addHeader("apikey", SUPABASE_ANON_KEY);
   http.addHeader("Authorization", String("Bearer ") + SUPABASE_ANON_KEY);
@@ -296,56 +395,125 @@ bool postParaSupabase(const String& jsonStr) {
     if (resp.length() < 300) Serial.println(resp);
   }
   http.end();
+  alimentarWDT();
   return (httpCode == 201);
 }
 
-// ====== Heartbeat: posta SO a bateria da propria receptora ======
-// Liga WiFi, le a bateria da receptora e posta em `leituras` com
-// dispositivo_id = a propria receptora (sensores zerados). Desliga WiFi no fim.
-// Chamado no boot e a cada 24h — NAO depende de pacote de estacao.
-void enviarBateriaReceptora() {
-  Serial.println("\n[BATERIA] Heartbeat da receptora (independe de estacao)...");
+// Planilha legada: so tenta se o WiFi ja esta de pe, nunca segura o envio.
+void postParaSheets(const String& jsonStr) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  if (!http.begin(client, GOOGLE_SCRIPT_URL)) return;
+  http.setTimeout(5000);
+  http.addHeader("Content-Type", "application/json");
+  int httpCode = http.POST(jsonStr);
+  Serial.printf("  [Sheets] HTTP %d\n", httpCode);
+  http.end();
+  alimentarWDT();
+}
 
-  // Ler a bateria ANTES de ligar o WiFi. Ate a v12 a ordem era inversa, e o
-  // radio derrubava o rail: medido em bancada, ligar o WiFi baixa a leitura
-  // em 25 raw no USB e ~60 raw na bateria, e multiplica o ruido por 10.
-  // Todo heartbeat historico foi medido no pior instante possivel.
-  uint16_t batRaw = lerBateriaRaw();
-  Serial.printf("[BATERIA] repouso (WiFi off): raw=%u\n", batRaw);
-
-  if (!conectarWiFi()) {
-    Serial.println("[BATERIA] sem WiFi, pulando (tenta de novo no proximo ciclo)");
-    return;
+// ====== Fila ======
+void enfileirar(const String& json) {
+  if (filaQtd == FILA_MAX) {            // cheia: descarta a mais velha
+    filaIni = (filaIni + 1) % FILA_MAX;
+    filaQtd--;
+    totalDescartados++;
+    Serial.println("[FILA] cheia, descartei a linha mais antiga");
   }
-  int sinalWifi = (WiFi.status() == WL_CONNECTED)
-                  ? rssiParaPct(WiFi.RSSI(), -100, -30) : 0;
+  int pos = (filaIni + filaQtd) % FILA_MAX;
+  fila[pos].json         = json;
+  fila[pos].epochChegada = agoraEpoch();
+  fila[pos].msChegada    = millis();
+  filaQtd++;
+  Serial.printf("[FILA] %d pendente(s)\n", filaQtd);
+}
+
+// Monta o JSON final com recebido_em = hora em que o dado chegou.
+String jsonComHora(int idx) {
+  const ItemFila& it = fila[idx];
+  time_t quando = it.epochChegada;
+  if (quando == 0) {
+    time_t agora = agoraEpoch();
+    if (agora != 0) quando = agora - (time_t)((millis() - it.msChegada) / 1000UL);
+  }
+  if (quando == 0) return it.json;      // sem relogio: banco carimba now()
+
+  char iso[32];
+  struct tm t;
+  gmtime_r(&quando, &t);
+  strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%SZ", &t);
+  // it.json termina em '}' : injeta o campo no fim
+  String s = it.json;
+  s.remove(s.length() - 1);
+  s += ",\"recebido_em\":\"";
+  s += iso;
+  s += "\"}";
+  return s;
+}
+
+// Liga o WiFi, manda tudo que esta na fila, desliga. Retorna true se esvaziou.
+bool esvaziarFila() {
+  if (filaQtd == 0) return true;
+  ultimaRetenta = millis();
+  if (!conectarWiFi()) {
+    totalSupabaseFalha++;
+    Serial.printf("[FILA] sem WiFi, %d pendente(s); tento de novo em 5 min\n", filaQtd);
+    desligarWiFi();
+    return false;
+  }
+  // Sinal de WiFi gravado na linha = o da hora do envio (como na v13).
+  String campoWifi = String("\"sinal_wifi_pct\":") + rssiParaPct(WiFi.RSSI(), -100, -30);
+  while (filaQtd > 0) {
+    // Nao deixa pacote LoRa esperando no FIFO do radio enquanto posta
+    if (loraLerRegistro(REG_IRQ_FLAGS_SX) & IRQ_RX_DONE_SX) break;
+    fila[filaIni].json.replace("\"sinal_wifi_pct\":0", campoWifi);
+    if (!postParaSupabase(jsonComHora(filaIni))) {
+      totalSupabaseFalha++;
+      break;
+    }
+    totalSupabaseOK++;
+    ultimoPostOK = millis();
+    fila[filaIni].json = "";
+    filaIni = (filaIni + 1) % FILA_MAX;
+    filaQtd--;
+  }
+  Serial.printf("Stats: rx=%u ign=%u | Supa ok=%u falha=%u | fila=%d descart=%u | reinitLoRa=%u\n",
+                totalRecebidos, totalIgnorados, totalSupabaseOK, totalSupabaseFalha,
+                filaQtd, totalDescartados, totalReinitLoRa);
+  desligarWiFi();
+  return filaQtd == 0;
+}
+
+// ====== Heartbeat: bateria da propria receptora ======
+// Entra na fila como qualquer leitura: se o WiFi falhar, retenta a cada 5 min
+// (na v13 esperava 24 h).
+void enfileirarHeartbeat() {
+  uint16_t batRaw = lerBateriaRaw();   // WiFi desligado aqui
+  Serial.printf("\n[BATERIA] heartbeat | repouso (WiFi off): raw=%u\n", batRaw);
 
   StaticJsonDocument<384> doc;
-  doc["dispositivo_id"]     = DISP_ID_RECEPTORA;   // a PROPRIA receptora
+  doc["dispositivo_id"]     = DISP_ID_RECEPTORA;
   doc["receptora_id"]       = DISP_ID_RECEPTORA;
   doc["versao_fw"]          = VERSAO_FW;
   doc["ciclo"]              = 0;
   doc["pacote"]             = 0;
   doc["sensor_pos"]         = 0;
-  doc["voltagem_bateria"]   = batRaw;   // bateria da receptora (mesmo valor nos 2 campos)
+  doc["voltagem_bateria"]   = batRaw;
   doc["voltagem_receptora"] = batRaw;
   doc["sinal_lora_pct"]     = 0;
-  doc["sinal_wifi_pct"]     = sinalWifi;
+  doc["sinal_wifi_pct"]     = 0;    // preenchido no envio (esvaziarFila)
   String json;
   serializeJson(doc, json);
-  Serial.printf("[BATERIA] raw=%u wifi=%d%% -> postando...\n", batRaw, sinalWifi);
-  if (postParaSupabase(json)) Serial.println("[BATERIA] OK");
-  else                        Serial.println("[BATERIA] FALHOU");
-
-  WiFi.disconnect(true, true);
-  WiFi.mode(WIFI_OFF);
-  delay(50);
+  enfileirar(json);
 }
 
-void processarEEnviar(const String& payload, int rssiLora, float snrLora) {
+// ====== Pacote LoRa da estacao ======
+// So monta o JSON e poe na fila. O radio ja voltou pro RX continuo antes daqui.
+void processarPacote(const String& payload, int rssiLora, float snrLora) {
   Serial.println("\n=========================================");
-  Serial.printf("RX | RSSI %d dBm | SNR %.1f | %d bytes\n",
-                rssiLora, snrLora, payload.length());
+  Serial.printf("RX | RSSI %d dBm | SNR %.1f | %d bytes\n", rssiLora, snrLora, payload.length());
   Serial.println(payload);
 
   StaticJsonDocument<384> docIn;
@@ -355,7 +523,6 @@ void processarEEnviar(const String& payload, int rssiLora, float snrLora) {
     return;
   }
 
-  // FILTRO: so processa pacotes de origens mapeadas
   String origem = docIn["origem"] | "";
   const char* dispIdEstacao = getDispIdFor(origem.c_str());
   if (dispIdEstacao == NULL) {
@@ -365,21 +532,40 @@ void processarEEnviar(const String& payload, int rssiLora, float snrLora) {
   }
   Serial.printf("OK: origem=%s -> disp_id=%s\n", origem.c_str(), dispIdEstacao);
 
-  // Liga WiFi agora pra postar (light sleep deixa WiFi off entre pacotes)
-  conectarWiFi();
-
   int sinalLora = rssiParaPct(rssiLora, -120, -30);
-  int sinalWifi = (WiFi.status() == WL_CONNECTED)
-                  ? rssiParaPct(WiFi.RSSI(), -100, -30) : 0;
+  uint16_t batReceptora = lerBateriaRaw();   // WiFi desligado: leitura limpa
 
-  // --- JSON Google Sheets (schema B) ---
+  StaticJsonDocument<512> docSupa;
+  docSupa["dispositivo_id"]     = dispIdEstacao;
+  docSupa["receptora_id"]       = DISP_ID_RECEPTORA;
+  docSupa["versao_fw"]          = docIn["versao"] | "";
+  docSupa["ciclo"]              = docIn["ciclo"]  | 0;
+  docSupa["pacote"]             = docIn["pacote"] | 0;
+  docSupa["sensor_pos"]         = docIn["sensor"]    | 0;
+  docSupa["umid_solo"]          = docIn["umid_solo"] | 0.0;
+  docSupa["temp_solo"]          = docIn["temp_solo"] | 0.0;
+  docSupa["ec"]                 = docIn["ec"]        | 0;
+  docSupa["ph"]                 = docIn["ph"]        | 0.0;
+  docSupa["n_mg_kg"]            = docIn["n"]         | 0;
+  docSupa["p_mg_kg"]            = docIn["p"]         | 0;
+  docSupa["k_mg_kg"]            = docIn["k"]         | 0;
+  docSupa["temp_ar"]            = docIn["temp_ar"]   | 0.0;
+  docSupa["umid_ar"]            = docIn["umid_ar"]   | 0.0;
+  docSupa["pluviometro_pulsos"] = docIn["pluv"]      | 0;
+  docSupa["voltagem_bateria"]   = docIn["bat"]       | 0;   // bateria da ESTACAO (ADC raw)
+  docSupa["voltagem_receptora"] = batReceptora;             // bateria da RECEPTORA
+  docSupa["sinal_lora_pct"]     = sinalLora;
+  docSupa["sinal_wifi_pct"]     = 0;                        // preenchido no envio (esvaziarFila)
+  String jsonSupa;
+  serializeJson(docSupa, jsonSupa);
+
+  // Planilha legada: guarda pra mandar junto se o WiFi subir
   StaticJsonDocument<512> docSheets;
   docSheets["origem"]     = origem;
   docSheets["versao"]     = docIn["versao"] | "";
   docSheets["ciclo"]      = docIn["ciclo"]  | 0;
   docSheets["pacote"]     = docIn["pacote"] | 0;
   docSheets["sinal_lora"] = sinalLora;
-  docSheets["sinal_wifi"] = sinalWifi;
   JsonArray arr = docSheets.createNestedArray("sensores");
   JsonObject s = arr.createNestedObject();
   s["id"]        = docIn["sensor"]    | 0;
@@ -395,60 +581,49 @@ void processarEEnviar(const String& payload, int rssiLora, float snrLora) {
   String jsonSheets;
   serializeJson(docSheets, jsonSheets);
 
-  // --- JSON Supabase ---
-  StaticJsonDocument<512> docSupa;
-  docSupa["dispositivo_id"]  = dispIdEstacao;   // resolvido pelo mapa
-  docSupa["receptora_id"]    = DISP_ID_RECEPTORA;
-  docSupa["versao_fw"]       = docIn["versao"] | "";
-  docSupa["ciclo"]           = docIn["ciclo"]  | 0;
-  docSupa["pacote"]          = docIn["pacote"] | 0;
-  docSupa["sensor_pos"]      = docIn["sensor"]    | 0;
-  docSupa["umid_solo"]       = docIn["umid_solo"] | 0.0;
-  docSupa["temp_solo"]       = docIn["temp_solo"] | 0.0;
-  docSupa["ec"]              = docIn["ec"]        | 0;
-  docSupa["ph"]              = docIn["ph"]        | 0.0;
-  docSupa["n_mg_kg"]         = docIn["n"]         | 0;
-  docSupa["p_mg_kg"]         = docIn["p"]         | 0;
-  docSupa["k_mg_kg"]         = docIn["k"]         | 0;
-  docSupa["temp_ar"]            = docIn["temp_ar"] | 0.0;
-  docSupa["umid_ar"]            = docIn["umid_ar"] | 0.0;
-  docSupa["pluviometro_pulsos"] = docIn["pluv"]    | 0;     // repassa do pacote LoRa
-  docSupa["voltagem_bateria"]   = docIn["bat"]     | 0;     // repassa do pacote LoRa (ADC raw)
-  docSupa["voltagem_receptora"] = lerBateriaRaw();          // bateria da PROPRIA receptora
-  docSupa["sinal_lora_pct"]     = sinalLora;
-  docSupa["sinal_wifi_pct"]     = sinalWifi;
-  String jsonSupa;
-  serializeJson(docSupa, jsonSupa);
+  enfileirar(jsonSupa);
 
-  Serial.println("Mandando p/ Sheets...");
-  if (postParaSheets(jsonSheets)) totalSheetsOK++; else totalSheetsFalha++;
+  // Tenta mandar ja (esvaziarFila liga e desliga o WiFi).
+  bool tudoEnviado = esvaziarFila();
+  if (tudoEnviado && conectarWiFi()) { postParaSheets(jsonSheets); desligarWiFi(); }
+}
 
-  Serial.println("Mandando p/ Supabase...");
-  if (postParaSupabase(jsonSupa)) totalSupabaseOK++; else totalSupabaseFalha++;
+// ====== Reinicio preventivo ======
+void talvezReiniciar() {
+  unsigned long agora = millis();
+  bool quieto = (agora - ultimoPacoteLoRa > QUIETO_ANTES_REINICIO_MS);
 
-  Serial.printf("Stats: rx=%u ign=%u | Sheets ok=%u falha=%u | Supa ok=%u falha=%u\n",
-                totalRecebidos, totalIgnorados,
-                totalSheetsOK, totalSheetsFalha,
-                totalSupabaseOK, totalSupabaseFalha);
-
-  // Desliga WiFi pra dormir economizando bateria ate proximo pacote
-  WiFi.disconnect(true, true);
-  WiFi.mode(WIFI_OFF);
-  delay(50);
+  if (agora > REINICIO_PREVENTIVO_MS && filaQtd == 0 && quieto) {
+    Serial.println("[REINICIO] 24 h ligado, fila vazia: reinicio preventivo");
+    delay(200);
+    ESP.restart();
+  }
+  if (filaQtd > 0 && agora - ultimoPostOK > SEM_POST_MAX_MS && quieto) {
+    // Perde a fila (RAM), mas WiFi preso ha 6 h nao ia mandar mesmo.
+    Serial.println("[REINICIO] 6 h sem conseguir postar: reiniciando");
+    delay(200);
+    ESP.restart();
+  }
 }
 
 void setup() {
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
 
-  setCpuFrequencyMhz(CPU_MHZ);   // v13: 80 MHz (era 240 fixo ate a v12)
-  btStop();                      // radio BT nunca e usado aqui
+  setCpuFrequencyMhz(CPU_MHZ);
+  btStop();
 
   Serial.begin(115200);
   delay(1000);
+
+  esp_task_wdt_init(WDT_SEGUNDOS, true);   // travou 2 min -> reinicia sozinho
+  esp_task_wdt_add(NULL);
+
+  WiFi.persistent(false);                  // nao grava config de WiFi na flash
+
   Serial.println("\n=========================================");
-  Serial.printf("RECEPTORA %s | FW v%s (wifi off entre pacotes)\n", DEVICE_CODIGO, VERSAO_FW);
-  Serial.printf("CPU %d MHz | heartbeat de bateria a cada %dh\n",
-                getCpuFrequencyMhz(), INTERVALO_BATERIA_H);
+  Serial.printf("RECEPTORA %s | FW v%s | reset: %d\n", DEVICE_CODIGO, VERSAO_FW, (int)esp_reset_reason());
+  Serial.printf("CPU %d MHz | heartbeat a cada %dh | fila %d | WDT %ds\n",
+                getCpuFrequencyMhz(), INTERVALO_BATERIA_H, FILA_MAX, WDT_SEGUNDOS);
   Serial.printf("Atende %d estacao(oes):\n", NUM_ESTACOES);
   for (int i = 0; i < NUM_ESTACOES; i++) {
     Serial.printf("  - %s -> %s\n", ESTACOES_ATENDIDAS[i].origem, ESTACOES_ATENDIDAS[i].uuid);
@@ -457,57 +632,77 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
 
-  iniciarLoRa();
-  conectarWiFi();
+  if (!iniciarLoRa()) {
+    Serial.println("ERRO: LoRa nao iniciou; reinicio em 60 s");
+    for (int i = 0; i < 60; i++) { piscarLED(1, 50); delay(900); alimentarWDT(); }
+    ESP.restart();
+  }
 
-  // OTA check no boot
-  verificarOTA();
-  ultimaCheckOTA = millis();
-
-  // Heartbeat inicial: ja reporta a bateria da receptora no boot
-  enviarBateriaReceptora();
+  // Heartbeat de boot (bateria lida antes do WiFi)
+  enfileirarHeartbeat();
   ultimaBateria = millis();
 
-  // Desliga WiFi - so liga quando chegar pacote LoRa.
-  WiFi.disconnect(true, true);
-  WiFi.mode(WIFI_OFF);
-  delay(100);
+  if (conectarWiFi()) verificarOTA();
+  ultimaCheckOTA = millis();
+  ultimoPostOK   = millis();   // conta as 6 h a partir do boot
+  esvaziarFila();
 
-  Serial.println("Aguardando pacotes (LoRa RX continuo, WiFi off)...");
   LoRa.receive();
+  ultimaSaude = millis();
+  Serial.println("Aguardando pacotes (LoRa RX continuo, WiFi off)...");
 }
 
 void loop() {
-  int tamanho = LoRa.parsePacket();
-  if (tamanho > 0) {
-    totalRecebidos++;
-    piscarLED(2, 100);
+  alimentarWDT();
+
+  // RX continuo: so mexe no radio quando o flag RxDone subir.
+  uint8_t irq = loraLerRegistro(REG_IRQ_FLAGS_SX);
+  if (irq & IRQ_RX_DONE_SX) {
+    int tamanho = LoRa.parsePacket();   // le, limpa flags (CRC ruim -> 0)
     String payload = "";
-    while (LoRa.available()) payload += (char)LoRa.read();
-    int rssi = LoRa.packetRssi();
-    float snr = LoRa.packetSnr();
-    // processarEEnviar liga WiFi, posta, e DESLIGA WiFi no fim
-    processarEEnviar(payload, rssi, snr);
-    LoRa.receive();
+    int rssi = 0; float snr = 0;
+    if (tamanho > 0) {
+      while (LoRa.available()) payload += (char)LoRa.read();
+      rssi = LoRa.packetRssi();
+      snr  = LoRa.packetSnr();
+    }
+    LoRa.receive();                     // volta a escutar ANTES do WiFi
+    if (tamanho > 0) {
+      totalRecebidos++;
+      ultimoPacoteLoRa = millis();
+      piscarLED(2, 100);
+      processarPacote(payload, rssi, snr);
+    } else {
+      Serial.println("RX com CRC ruim, descartado");
+    }
   }
 
-  // OTA check periodico (a cada 6h)
+  // Fila pendente: retenta a cada 5 min
+  if (filaQtd > 0 && millis() - ultimaRetenta > INTERVALO_RETENTA_MS) {
+    esvaziarFila();
+  }
+
+  // Heartbeat a cada 24 h (entra na fila; falha nao espera mais 24 h)
+  if (millis() - ultimaBateria > INTERVALO_BATERIA_MS) {
+    enfileirarHeartbeat();
+    ultimaBateria = millis();
+    esvaziarFila();
+  }
+
+  // OTA a cada 6 h
   if (millis() - ultimaCheckOTA > INTERVALO_OTA_MS) {
     Serial.println("\n[OTA] Check periodico de 6h...");
-    conectarWiFi();
     verificarOTA();
-    WiFi.disconnect(true, true);
-    WiFi.mode(WIFI_OFF);
+    desligarWiFi();
     ultimaCheckOTA = millis();
-    LoRa.receive();
   }
 
-  // Heartbeat de bateria da receptora (a cada 24h, independente de estacao)
-  if (millis() - ultimaBateria > INTERVALO_BATERIA_MS) {
-    enviarBateriaReceptora();
-    ultimaBateria = millis();
-    LoRa.receive();
+  // Saude do radio a cada 60 s
+  if (millis() - ultimaSaude > INTERVALO_SAUDE_MS) {
+    checarSaudeLoRa();
+    ultimaSaude = millis();
   }
 
+  talvezReiniciar();
   delay(20);
 }
