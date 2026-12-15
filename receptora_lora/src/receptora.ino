@@ -14,6 +14,14 @@
  * PINOS (Placa AI Agro): LoRa SCK 18 | MISO 19 | MOSI 23 | SS 5 | RST 14 | DIO0 27 | LED 2
  *
  * ---------------------------------------------------------------------------
+ * v15 (15/dez/2026) — watchdog x HTTPS
+ *   Erro da v14: watchdog de 120 s e o handshake TLS do WiFiClientSecure tem
+ *   timeout padrao de 120 s, sem alimentar o WDT no meio. Com WiFi fraco o ESP
+ *   podia reiniciar no meio do HTTPS (OTA, POST) e nunca postar nada.
+ *   Correcao: toda conexao HTTPS usa handshake de no maximo 20 s e conexao de
+ *   10 s (prepararTLS/prepararHTTP) e o WDT e alimentado antes de cada chamada.
+ *   Pior caso por chamada ~40 s, bem abaixo dos 120 s do WDT.
+ * ---------------------------------------------------------------------------
  * v14 (07/dez/2026) — "so manda quando alguem liga" (Bela Vista)
  *
  * O banco mostrou (receptora e3ec937e, Bela):
@@ -65,8 +73,8 @@
 #include "soc/rtc_cntl_reg.h"
 
 // ====== Versao do firmware (sincronizar com arquivo VERSION do repo) ======
-#define VERSAO_FW "14"
-#define VERSAO_NUM 14
+#define VERSAO_FW "15"
+#define VERSAO_NUM 15
 
 // Clock da CPU: 80 MHz desde a v13 (~20-25 mA em repouso; 80 e o piso do WiFi).
 #ifndef CPU_MHZ
@@ -194,6 +202,20 @@ ItemFila fila[FILA_MAX];
 int filaIni = 0, filaQtd = 0;
 
 void alimentarWDT() { esp_task_wdt_reset(); }
+
+// v15: limites de tempo do HTTPS, todos bem abaixo do WDT de 120 s.
+const unsigned long TLS_HANDSHAKE_S   = 20;     // padrao do core era 120 s
+const int           HTTP_CONNECT_MS   = 10000;
+void prepararTLS(WiFiClientSecure& c) {
+  c.setInsecure();
+  c.setHandshakeTimeout(TLS_HANDSHAKE_S);
+  c.setTimeout(10);                              // leitura do socket, em segundos
+  alimentarWDT();
+}
+void prepararHTTP(HTTPClient& h, int timeoutMs) {
+  h.setConnectTimeout(HTTP_CONNECT_MS);
+  h.setTimeout(timeoutMs);
+}
 
 void piscarLED(int vezes, int ms) {
   for (int i = 0; i < vezes; i++) {
@@ -328,14 +350,14 @@ void verificarOTA() {
   }
   Serial.printf("OTA: checando versao (atual: %s)...\n", VERSAO_FW);
   WiFiClientSecure client;
-  client.setInsecure();
+  prepararTLS(client);
   HTTPClient http;
   String urlVersion = String(OTA_URL_VERSION) + "?cb=" + String(esp_random());
   if (!http.begin(client, urlVersion)) {
     Serial.println("OTA: falha ao abrir URL de versao");
     return;
   }
-  http.setTimeout(10000);
+  prepararHTTP(http, 10000);
   int code = http.GET();
   if (code != 200) {
     Serial.printf("OTA: HTTP %d ao ler VERSION, pulando\n", code);
@@ -355,7 +377,7 @@ void verificarOTA() {
   Serial.printf("OTA: nova versao %s (atual %s)\n", novaVersao.c_str(), VERSAO_FW);
   String urlBin = OTA_URL_BINARIO + "?cb=" + String(esp_random());
   WiFiClientSecure clientUpdate;
-  clientUpdate.setInsecure();
+  prepararTLS(clientUpdate);
   httpUpdate.rebootOnUpdate(true);
   esp_task_wdt_init(WDT_SEGUNDOS_OTA, true);   // download pode passar de 2 min
   alimentarWDT();
@@ -380,10 +402,10 @@ void verificarOTA() {
 bool postParaSupabase(const String& jsonStr) {
   if (WiFi.status() != WL_CONNECTED) return false;
   WiFiClientSecure client;
-  client.setInsecure();
+  prepararTLS(client);
   HTTPClient http;
   if (!http.begin(client, SUPABASE_URL)) return false;
-  http.setTimeout(10000);
+  prepararHTTP(http, 10000);
   http.addHeader("apikey", SUPABASE_ANON_KEY);
   http.addHeader("Authorization", String("Bearer ") + SUPABASE_ANON_KEY);
   http.addHeader("Content-Type", "application/json");
@@ -403,10 +425,10 @@ bool postParaSupabase(const String& jsonStr) {
 void postParaSheets(const String& jsonStr) {
   if (WiFi.status() != WL_CONNECTED) return;
   WiFiClientSecure client;
-  client.setInsecure();
+  prepararTLS(client);
   HTTPClient http;
   if (!http.begin(client, GOOGLE_SCRIPT_URL)) return;
-  http.setTimeout(5000);
+  prepararHTTP(http, 5000);
   http.addHeader("Content-Type", "application/json");
   int httpCode = http.POST(jsonStr);
   Serial.printf("  [Sheets] HTTP %d\n", httpCode);
