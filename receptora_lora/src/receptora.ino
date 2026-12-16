@@ -51,8 +51,8 @@
 // nao 20s), posta no Supabase, desliga WiFi. Mais robusto que light sleep.
 // Consumo medio: ~30mA (LoRa RX + ESP32 active + WiFi off).
 // Mantem TESTE_FAZENDA_EST2 + leitura bateria propria + voltagem_receptora.
-#define VERSAO_FW "15"
-#define VERSAO_NUM 15
+#define VERSAO_FW "16"
+#define VERSAO_NUM 16
 
 // Clock da CPU. Ate a v12 a receptora rodava a 240 MHz o tempo todo, mesmo
 // passando ~24h/dia so em polling de SPI (LoRa.parsePacket + delay 20ms).
